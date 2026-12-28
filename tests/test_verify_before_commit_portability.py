@@ -179,8 +179,38 @@ def main():
         assert_no_markers(primary, caller)
         print("PASS linked worktree exit", result.returncode)
 
+        # The staged scanner must inspect this worktree's index, not the
+        # primary worktree's different index. Use only a synthetic marker.
+        for name in ("runner_seen", "bridge_seen"):
+            (linked / name).unlink(missing_ok=True)
+        synthetic_marker = "-----BEGIN " + "PRIVATE KEY-----\nfixture only\n"
+        (primary / "sample.txt").write_text(synthetic_marker)
+        git(primary, "add", "sample.txt")
+        assert git(primary, "diff", "--cached", "--name-only").stdout.strip() == "sample.txt"
+        assert not git(linked, "diff", "--cached", "--name-only").stdout.strip()
+        result = run([str(linked_verifier)], caller)
+        assert result.returncode == 0, result
+        assert (linked / "runner_seen").is_file()
+        assert (linked / "bridge_seen").is_file()
+        assert_no_markers(primary, caller)
+        print("PASS linked clean index distinct from primary index")
+        git(primary, "restore", "--staged", "sample.txt")
+        git(primary, "restore", "sample.txt")
+
+        for name in ("runner_seen", "bridge_seen"):
+            (linked / name).unlink()
+        (linked / "sample.txt").write_text(synthetic_marker)
+        git(linked, "add", "sample.txt")
+        assert not git(primary, "diff", "--cached", "--name-only").stdout.strip()
+        assert git(linked, "diff", "--cached", "--name-only").stdout.strip() == "sample.txt"
+        result = run([str(linked_verifier)], caller)
+        assert result.returncode == 1, result
+        assert "Potential secrets in: sample.txt" in result.stdout, result
+        assert_no_markers(primary, caller, linked)
+        print("PASS linked staged scanner refuses synthetic marker")
+
         print(
-            "PASS fixture suite (11 existing checks + 2 added cases): "
+            "PASS fixture suite (13 existing checks + 2 added cases): "
             "real Git and scanner; synthetic runner/bridge; "
             "no host acceptance"
         )
