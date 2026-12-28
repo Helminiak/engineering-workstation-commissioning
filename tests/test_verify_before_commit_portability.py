@@ -1,5 +1,6 @@
 """Isolated portability fixtures; deliberately not a commissioning acceptance test."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -61,6 +62,47 @@ def main():
                 assert (a / "runner_seen").exists() and (a / "bridge_seen").exists()
             print("PASS", label, "exit", result.returncode)
 
+        def assert_no_markers(*roots):
+            for root in roots:
+                for name in ("runner_seen", "bridge_seen"):
+                    marker = root / name
+                    assert not marker.exists(), marker
+
+        # Preserve clean fixtures for the final linked-worktree case.
+        primary = base / "linked primary"
+        caller = base / "linked caller"
+        shutil.copytree(a, primary, symlinks=True)
+        shutil.copytree(b, caller, symlinks=True)
+
+        # Missing python3 with real Bash, dirname and Git available.
+        limited_bin = base / "limited-bin"
+        limited_bin.mkdir()
+        for name in ("bash", "dirname", "git"):
+            executable = shutil.which(name)
+            assert executable is not None, name
+            (limited_bin / name).symlink_to(Path(executable).absolute())
+
+        # run() replaces the subprocess environment when env is supplied.
+        limited_env = {
+            "PATH": str(limited_bin),
+            "HOME": env["HOME"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "TMPDIR": str(base),
+            "LC_ALL": "C",
+        }
+        assert shutil.which("python3", path=limited_env["PATH"]) is None
+        assert os.access(a / ".venv/bin/python", os.X_OK)
+        assert_no_markers(a, b)
+
+        result = run([str(verifier)], b, env=limited_env)
+        assert result.returncode == 1, result
+        assert result.stderr == (
+            "Required python3 interpreter is unavailable.\n"
+        ), result
+        assert_no_markers(a, b)
+        print("PASS missing python3 exit", result.returncode)
+
         verify("unrelated cwd", 0)
         verify("outside Git", 0, base)
         verify("nested cwd", 0, a / "tests")
@@ -95,7 +137,53 @@ def main():
         link.symlink_to(verifier)
         assert run([str(link)], base).returncode == 1
         print("PASS symlink refused")
-        print("11/11 fixture checks: real Git and scanner; synthetic runner/bridge; no host acceptance")
+        # Linked worktree last, isolated from relocation and decoy checks.
+        linked = base / "linked worktree with spaces"
+        git(primary, "worktree", "add", "--detach", str(linked), "HEAD")
+        assert (linked / ".git").is_file()
+
+        # Every fixture script and test must be tracked and checked out.
+        fixture_files = sorted(
+            path.relative_to(primary)
+            for directory in ("scripts", "tests")
+            for path in (primary / directory).rglob("*")
+            if path.is_file()
+        )
+        assert any(path.parts[0] == "scripts" for path in fixture_files)
+        assert any(path.parts[0] == "tests" for path in fixture_files)
+
+        tracked = run(
+            [
+                "git", "ls-files", "--error-unmatch", "--",
+                *(str(path) for path in fixture_files),
+            ],
+            linked,
+        )
+        assert tracked.returncode == 0, tracked
+        for path in fixture_files:
+            assert (linked / path).is_file(), path
+
+        linked_verifier = linked / "scripts/verify-before-commit.sh"
+        assert linked_verifier.is_file()
+        assert os.access(linked_verifier, os.X_OK)
+
+        (linked / ".venv/bin").mkdir(parents=True)
+        (linked / ".venv/bin/python").symlink_to(sys.executable)
+        assert os.access(linked / ".venv/bin/python", os.X_OK)
+        assert_no_markers(primary, caller, linked)
+
+        result = run([str(linked_verifier)], caller)
+        assert result.returncode == 0, result
+        assert (linked / "runner_seen").is_file()
+        assert (linked / "bridge_seen").is_file()
+        assert_no_markers(primary, caller)
+        print("PASS linked worktree exit", result.returncode)
+
+        print(
+            "PASS fixture suite (11 existing checks + 2 added cases): "
+            "real Git and scanner; synthetic runner/bridge; "
+            "no host acceptance"
+        )
 
 
 if __name__ == "__main__":
